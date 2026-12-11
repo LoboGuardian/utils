@@ -97,3 +97,129 @@ flock -w 60 9 || die "another appimage-update instance is running"
 mkdir -p "$STATE_DIR"
 N_FAIL=0; N_UPD=0; N_CUR=0; N_AVAIL=0; N_SKIP=0
 
+# ── version comparison (real semver, not sort -V) ───────────────────────────
+# sort -V orders 2.0.0-beta.0 > 2.0.0, the reverse of semver: a prerelease is
+# always LOWER than its final version. With sort -V a beta build would block
+# the update to the stable 2.0.0 forever.
+ver_of() { sed -n 's/.*[^0-9]\([0-9]\+\.[0-9]\+\.[0-9]\+\(-[0-9A-Za-z.]\+\)\?\).*/\1/p' <<<"$1" | head -1; }
+
+ver_cmp() { # ver_cmp <a> <b> → -1 if a<b, 0 if equal, 1 if a>b
+  python3 - "$1" "$2" <<'PYEOF'
+import re, sys
+def key(v):
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$", v.strip())
+    if not m:
+        return None
+    core = tuple(int(x) for x in m.group(1, 2, 3))
+    pre = m.group(4)
+    # no prerelease > prerelease (semver §11)
+    return (core, 1 if pre is None else 0,
+            tuple((0, int(p)) if p.isdigit() else (1, p) for p in (pre or "").split(".") if p))
+a, b = key(sys.argv[1]), key(sys.argv[2])
+if a is None or b is None:
+    sys.exit(3)
+print(-1 if a < b else (0 if a == b else 1))
+PYEOF
+}
+
+# ── electron-builder feed (latest-*.yml): versioned name + sha512 ───────────
+# electron-builder releases put the version in the asset name
+# (App-2.0.0.AppImage), so /latest/download/<asset> is frozen. latest-linux.yml
+# does have a stable URL and names the current asset.
+FEED_SHA512=""; FEED_SIZE=""; FEED_NAME=""; FEED_VERSION=""
+resolve_feed() { # resolve_feed <feed-url>  → sets RESOLVED_URL
+  local feed="$1" tmp name
+  tmp=$(mktemp)
+  if ! curl -fsSL --max-time 45 -o "$tmp" "$feed"; then rm -f "$tmp"; return 1; fi
+  FEED_VERSION=$(awk -F': *' '/^version:/{print $2; exit}' "$tmp")
+  name=$(awk -F': *' '/^path:/{print $2; exit}' "$tmp")
+  [ -z "$name" ] && name=$(awk '/^ *- url:/{sub(/^ *- url: */,""); print; exit}' "$tmp")
+  FEED_SHA512=$(awk -F': *' '/^sha512:/{v=$2} END{print v}' "$tmp")
+  FEED_SIZE=$(awk -F': *' '/^size:/{v=$2} END{print v}' "$tmp")
+  rm -f "$tmp"
+  [ -n "$name" ] || return 1
+  FEED_NAME="$name"
+  RESOLVED_URL="${feed%/*}/$name"
+}
+
+# ── structural validation of a downloaded file ──────────────────────────────
+validate_file() { # validate_file <path> <expected_len|""
+  local f="$1" want_len="${2:-}" size magic
+  [ -s "$f" ] || { err "empty download"; return 1; }
+  size=$(stat -c %s "$f")
+
+  if [ -n "$want_len" ] && [ "$size" != "$want_len" ]; then
+    err "length $size ≠ Content-Length $want_len"; return 1
+  fi
+  if [ -n "${MIN_SIZE:-}" ] && (( size < MIN_SIZE )); then
+    err "file too small ($size < $MIN_SIZE): did the URL return HTML?"; return 1
+  fi
+
+  magic=$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')
+  [ "$magic" = "7f454c46" ] || { err "not an ELF (magic=$magic): the URL returned something else"; return 1; }
+  if [ "$(dd if="$f" bs=1 skip=8 count=2 2>/dev/null)" != "AI" ]; then
+    err "AppImage signature missing at offset 8"; return 1
+  fi
+
+  chmod +x "$f"
+  if ! timeout 30 "$f" --appimage-version >/dev/null 2>&1; then
+    err "the AppImage does not start (broken runtime or FUSE missing?)"; return 1
+  fi
+  return 0
+}
+
+refresh_desktop() {
+  [ -n "${DESKTOP_FILE:-}" ] && [ -f "$DESKTOP_FILE" ] && \
+    command -v update-desktop-database >/dev/null && \
+    update-desktop-database "$(dirname "$DESKTOP_FILE")" >/dev/null 2>&1
+  [ -n "${ICON_DIR:-}" ] && [ -d "$ICON_DIR" ] && \
+    command -v gtk-update-icon-cache >/dev/null && \
+    gtk-update-icon-cache -f -t "$ICON_DIR" >/dev/null 2>&1
+  return 0
+}
+
+write_state() { # write_state <file> <etag> <lastmod> <length> <sha256> <asset> [seeded]
+  {
+    printf 'ETAG="%s"\nLASTMOD="%s"\nLENGTH="%s"\n' "$2" "$3" "$4"
+    printf 'SHA256_STATE="%s"\nASSET="%s"\nUPDATED="%s"\n' "$5" "$6" "$(date +%F)"
+    [ -n "${7:-}" ] && printf 'SEEDED=1\n'
+  } > "$1"
+}
+
+# verify_download <slug> <file> <expected_len|""> → sets NEWSHA; 1 on failure
+verify_download() {
+  local slug="$1" new="$2" len="$3" got512
+  validate_file "$new" "$len" || return 1
+  if [ -n "$FEED_SHA512" ]; then
+    got512=$(openssl dgst -sha512 -binary "$new" 2>/dev/null | base64 -w0)
+    if [ "$got512" != "$FEED_SHA512" ]; then
+      err "$slug: sha512 does not match the feed (assets replaced or corrupt download)"
+      return 1
+    fi
+    (( QUIET )) || printf '%s✓%s %s: sha512 verified against the feed\n' "$c_ok" "$c_off" "$slug"
+  fi
+  NEWSHA=$(sha256sum "$new" | cut -d' ' -f1)
+  if [ -n "${SHA256:-}" ] && [ "$NEWSHA" != "$SHA256" ]; then
+    err "$slug: sha256 does not match the .conf (expected $SHA256, got $NEWSHA)"; return 1
+  fi
+}
+
+# install_swap <slug> <file> → atomic swap with a .prev backup; 1 on failure
+# (the previous binary is restored when the new one cannot start)
+install_swap() {
+  local slug="$1" new="$2" bak="$DEST.prev"
+  mkdir -p "$(dirname "$DEST")"
+  if [ -f "$DEST" ]; then
+    cp -a "$DEST" "$bak" 2>/dev/null || { err "$slug: cannot create backup"; return 1; }
+  fi
+  if ! install -m 755 "$new" "$DEST.tmp" || ! mv -f "$DEST.tmp" "$DEST"; then
+    err "$slug: install failed; restoring"; [ -f "$bak" ] && mv -f "$bak" "$DEST"
+    return 1
+  fi
+  if ! timeout 30 "$DEST" --appimage-version >/dev/null 2>&1; then
+    err "$slug: installed binary does not start; rolling back"
+    [ -f "$bak" ] && mv -f "$bak" "$DEST"
+    return 1
+  fi
+}
+
