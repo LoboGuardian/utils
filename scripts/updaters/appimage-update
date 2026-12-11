@@ -223,3 +223,145 @@ install_swap() {
   fi
 }
 
+process() { # process <slug>
+  local slug="$1" conf="$CONF_DIR/$1.conf" st="$STATE_DIR/$1.state"
+  reset_conf
+  # shellcheck disable=SC1090
+  . "$conf" || { err "$slug: unreadable .conf"; N_FAIL=$((N_FAIL+1)); return; }
+  [ -n "${DEST:-}" ] || { err "$slug: DEST is missing"; N_FAIL=$((N_FAIL+1)); return; }
+  [ -n "${URL:-}" ] || [ -n "${FEED_URL:-}" ] || { err "$slug: URL or FEED_URL is missing"; N_FAIL=$((N_FAIL+1)); return; }
+
+  # DEST must live under $HOME (never /usr/local/bin by accident)
+  case "$DEST" in
+    "$HOME"/*) ;;
+    *) err "$slug: DEST outside \$HOME ($DEST)"; N_FAIL=$((N_FAIL+1)); return ;;
+  esac
+
+  FEED_SHA512=""; FEED_SIZE=""; FEED_NAME=""; FEED_VERSION=""; RESOLVED_URL=""
+  if [ -n "${FEED_URL:-}" ]; then
+    if ! resolve_feed "$FEED_URL"; then
+      err "$slug: cannot read feed $FEED_URL"; N_FAIL=$((N_FAIL+1)); return
+    fi
+    URL="$RESOLVED_URL"
+    (( QUIET )) || printf '%s·%s %s: feed v%s → %s\n' "$c_dim" "$c_off" "$slug" "${FEED_VERSION:-?}" "$FEED_NAME"
+  fi
+
+  # version baseline: the state wins, then the .conf ASSET, then the DEST
+  # file name (useful when the file is called App-2.0.0.AppImage).
+  local CONF_ASSET="${ASSET:-}"
+  local OLD_ETAG="" OLD_LM="" OLD_LEN="" OLD_SHA="" OLD_UPDATED="" OLD_NAME=""
+  # The state is sourced as globals too: clear its keys first, or a state file
+  # without them inherits the previous app's validators. prev_*/sha256 are the
+  # keys of the first state format, still found on older installs.
+  ETAG=""; LASTMOD=""; LENGTH=""; SHA256_STATE=""; UPDATED=""; ASSET=""
+  prev_etag=""; prev_lmod=""; prev_size=""; sha256=""
+  [ -f "$st" ] && { . "$st"; OLD_ETAG="${ETAG:-$prev_etag}"; OLD_LM="${LASTMOD:-$prev_lmod}"; OLD_LEN="${LENGTH:-$prev_size}"; OLD_SHA="${SHA256_STATE:-$sha256}"; OLD_UPDATED="${UPDATED:-}"; OLD_NAME="${ASSET:-}"; }
+
+  # ── HEAD: cheap validators ───────────────────────────────────────────────
+  local hdrs code etag lm len
+  hdrs=$(curl -fsSIL --max-time 45 --retry 1 "$URL" 2>/dev/null)
+  code=$(printf '%s\n' "$hdrs" | awk '/^HTTP\//{c=$2} END{print c+0}')
+  etag=$(printf '%s\n' "$hdrs" | awk -F': ' 'tolower($1)=="etag"{v=$2} END{gsub(/[\r"]/,"",v); print v}')
+  lm=$(printf '%s\n'   "$hdrs" | awk -F': ' 'tolower($1)=="last-modified"{v=$2} END{gsub(/\r/,"",v); print v}')
+  len=$(printf '%s\n'  "$hdrs" | awk -F': ' 'tolower($1)=="content-length"{v=$2} END{gsub(/\r/,"",v); print v}')
+
+  if [ "$code" != "200" ]; then
+    err "$slug: HEAD returned HTTP $code (URL changed? login required?)"; N_FAIL=$((N_FAIL+1)); return
+  fi
+
+  # ── downgrade guard ──────────────────────────────────────────────────────
+  # Without it a "stable" feed replaces a beta build with the previous stable
+  # release (verified: latest-linux.yml offered 1.18.0 over 2.0.0-beta.0).
+  local base_name="${OLD_NAME:-${CONF_ASSET:-$(basename "$DEST")}}" goal_name="${FEED_NAME:-$(basename "$URL")}"
+  local v_base v_goal cmp
+  v_base=$(ver_of "$base_name"); v_goal=$(ver_of "$goal_name")
+  if [ -n "$v_base" ] && [ -n "$v_goal" ] && [ "${ALLOW_DOWNGRADE:-0}" != "1" ] && (( ! FORCE )); then
+    cmp=$(ver_cmp "$v_goal" "$v_base" || echo 3)
+    if [ "$cmp" = "-1" ]; then
+      warn "$slug: feed offers $v_goal, installed is $v_base → refusing to downgrade"
+      warn "      (set ALLOW_DOWNGRADE=1 in the .conf, or pass --force)"
+      N_SKIP=$((N_SKIP+1)); return
+    fi
+  fi
+
+  # ── update? ─────────────────────────────────────────────────────────────
+  local changed=1
+  if (( ! FORCE )); then
+    if [ -n "$FEED_NAME" ] && [ "$FEED_NAME" != "$OLD_NAME" ]; then changed=1
+    elif [ -n "$etag" ] && [ "$etag" = "$OLD_ETAG" ]; then changed=0
+    elif [ -n "$lm" ] && [ "$lm" = "$OLD_LM" ]; then changed=0
+    elif [ -n "$len" ] && [ -z "$etag" ] && [ -z "$lm" ] && [ "$len" = "$OLD_LEN" ]; then changed=0
+    fi
+  fi
+
+  if (( SEED )); then
+    local sha=""
+    [ -f "$DEST" ] && sha=$(sha256sum "$DEST" | cut -d' ' -f1)
+    write_state "$st" "$etag" "$lm" "$len" "$sha" "$FEED_NAME" seeded
+    ok "$slug: state recorded (${len:-?} bytes)"
+    return
+  fi
+
+  if (( changed == 0 )); then
+    N_CUR=$((N_CUR+1)); ok "$slug: up to date"; return
+  fi
+
+  if (( CHECK )); then
+    N_AVAIL=$((N_AVAIL+1))
+    printf '%s↑%s %s: update available (%s → %s)\n' "$c_warn" "$c_off" "$slug" \
+      "${OLD_LEN:+$(numfmt --to=iec "$OLD_LEN" 2>/dev/null || echo "$OLD_LEN")}" \
+      "${len:+$(numfmt --to=iec "$len" 2>/dev/null || echo "$len")}"
+    return
+  fi
+
+  # ── download ─────────────────────────────────────────────────────────────
+  (( QUIET )) || printf '%s↓%s %s: downloading %s…\n' "$c_dim" "$c_off" "$slug" "${len:+$(numfmt --to=iec "$len" 2>/dev/null || echo "$len bytes")}"
+  local tmp; tmp=$(mktemp -d "${TMPDIR:-/tmp}/appimage-update.XXXXXX")
+  local new="$tmp/new.AppImage"
+  if ! curl -fL --retry 2 --max-time 900 -o "$new" "$URL" 2>/dev/null; then
+    err "$slug: download failed"; rm -rf "$tmp"; N_FAIL=$((N_FAIL+1)); return
+  fi
+
+  NEWSHA=""
+  if ! verify_download "$slug" "$new" "$len"; then
+    rm -rf "$tmp"; N_FAIL=$((N_FAIL+1)); return
+  fi
+  local newsha="$NEWSHA"
+  if [ -n "$OLD_SHA" ] && [ "$newsha" = "$OLD_SHA" ]; then
+    (( DRY )) && ok "$slug: dry-run, same content (sha256 unchanged)" || \
+      ok "$slug: same content (sha256 unchanged); state updated"
+    write_state "$st" "$etag" "$lm" "$len" "$newsha" "$FEED_NAME"
+    rm -rf "$tmp"; N_CUR=$((N_CUR+1)); return
+  fi
+
+  if (( DRY )); then
+    ok "$slug: download and validation OK (dry-run, not installed) sha256=${newsha:0:12}"; rm -rf "$tmp"; return
+  fi
+
+  if ! install_swap "$slug" "$new"; then
+    rm -rf "$tmp"; N_FAIL=$((N_FAIL+1)); return
+  fi
+  write_state "$st" "$etag" "$lm" "$len" "$newsha" "$FEED_NAME"
+  refresh_desktop
+  rm -rf "$tmp"
+  N_UPD=$((N_UPD+1))
+  ok "$slug: installed $DEST ($(numfmt --to=iec "$len" 2>/dev/null || echo "$len"))"
+}
+
+# ── main ────────────────────────────────────────────────────────────────────
+if [ "${#SLUGS[@]}" -gt 0 ]; then
+  for s in "${SLUGS[@]}"; do
+    [ -f "$CONF_DIR/$s.conf" ] || { err "no such config $CONF_DIR/$s.conf"; N_FAIL=$((N_FAIL+1)); continue; }
+    process "$s"
+  done
+else
+  for c in "${CONFS[@]}"; do process "${c%.conf}"; done
+fi
+
+if (( ! QUIET )); then
+  printf '\n%s── summary ──%s updated %d · current %d · available %d · skipped %d · errors %d\n' \
+    "$c_dim" "$c_off" "$N_UPD" "$N_CUR" "$N_AVAIL" "$N_SKIP" "$N_FAIL"
+fi
+(( CHECK )) && (( N_AVAIL > 0 )) && exit 2
+(( N_FAIL > 0 )) && exit 1
+exit 0
