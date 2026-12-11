@@ -1,40 +1,55 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# nano_settings.sh — write a known-good ~/.nanorc
+#
+# Safe to run again: the file is rewritten, never appended to, so a second
+# run cannot duplicate settings. An existing ~/.nanorc that differs is kept
+# as ~/.nanorc.bak-<date> first. Every option below exists in nano 9
+# (checked against `man nanorc`).
+#
+# Usage: nano_settings.sh [--dry-run]   # --dry-run prints the file only
+set -euo pipefail
 
-# Define the .nanorc file location
 NANORC_FILE="$HOME/.nanorc"
 
-# Check if the .nanorc file exists; create it if not
-if [ ! -f "$NANORC_FILE" ]; then
-    touch "$NANORC_FILE"
+read -r -d '' CONTENT <<'EOF' || true
+# ~/.nanorc — written by nano_settings.sh (LoboGuardian/utils)
+
+# Show line numbers in the left margin
+set linenumbers
+
+# Wrap long lines on screen instead of scrolling sideways
+set softwrap
+
+# With softwrap on, break lines at blanks (spaces, tabs), not mid-word
+set atblanks
+
+# Start each new line with the indentation of the previous one
+set autoindent
+
+# Show a scrollbar on the right with the viewport's position in the file
+set indicator
+
+# Use a one-line bar at the bottom (file name, position, state)
+set minibar
+
+# Spell checker for ^T (Fedora's /etc/nanorc already sets it; harmless here)
+set speller "hunspell"
+EOF
+
+if [[ "${1:-}" == "--dry-run" ]]; then
+    printf '%s\n' "$CONTENT"
+    exit 0
 fi
 
-# Enable line numbers and soft wrap by appending to ~/.nanorc
-# Append the comments and settings to the .nanorc file
-{
-    echo "# .nanorc Configuration File"
-    echo ""
-    echo "# Enable line numbers in the left margin for easier navigation"
-    echo "set linenumbers"
-    echo ""
-    echo "# Wrap long lines at the edge of the screen for better readability"
-    echo "set softwrap"
-    echo ""
-    echo "# Treat consecutive blank lines as a single blank line"
-    echo "set atblanks"
-    echo ""
-    echo "# Automatically indent new lines to match the previous line's indentation"
-    echo "set autoindent"
-    echo ""
-    echo "# Enable visual indicators for selected text and operation status"
-    echo "set indicator"
-    echo ""
-    echo "# Show a minimized toolbar at the bottom for additional options"
-    echo "set minibar"
-    echo ""
-    echo "# Set 'hunspell' as the spell checker for real-time spelling assistance"
-    echo "set speller hunspell"
-} >> "$NANORC_FILE"
+if [[ -f "$NANORC_FILE" ]]; then
+    if [[ "$(cat "$NANORC_FILE")" == "$CONTENT" ]]; then
+        echo "$NANORC_FILE is already up to date."
+        exit 0
+    fi
+    backup="$NANORC_FILE.bak-$(date +%F)"
+    cp -p "$NANORC_FILE" "$backup"
+    echo "Previous file kept as $backup"
+fi
 
-echo ".nanorc has been updated."
-
-echo "Nano has been configured. You can check your $NANORC_FILE."
+printf '%s\n' "$CONTENT" > "$NANORC_FILE"
+echo "Wrote $NANORC_FILE"
