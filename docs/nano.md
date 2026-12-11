@@ -1,82 +1,63 @@
-nano is a simple and powerful text editor for Unix-like systems. While it comes with default settings, there are several useful configurations you can implement to enhance your experience. Here are some suggestions:
-1. Configuration File
+# nano configuration
 
-You can create or modify the ~/.nanorc file to add custom settings and key bindings.
-2. Syntax Highlighting
+nano reads `/etc/nanorc` and then `~/.nanorc`. Every option below exists in
+nano 9 (checked against `man nanorc`); an unknown option makes nano print an
+error at startup.
 
-Enable syntax highlighting for better readability. To do this, include syntax definitions in your ~/.nanorc file. For example, you can include:
+## Quick setup
 
+[`scripts/nano_settings.sh`](../scripts/nano_settings.sh) writes the
+recommended `~/.nanorc`. It is safe to run again: the file is rewritten, never
+appended to, and a different existing file is kept as
+`~/.nanorc.bak-<date>`.
 
-include /usr/share/nano/*.nanorc
+```bash
+scripts/nano_settings.sh --dry-run   # print the file it would write
+scripts/nano_settings.sh             # write it
+```
 
-3. Enable Line Numbers
+## What each option does
 
-To display line numbers, you can set the following option in your ~/.nanorc:
+| Option | Effect |
+|--------|--------|
+| `set linenumbers` | Line numbers in the left margin |
+| `set softwrap` | Wrap long lines on screen instead of scrolling sideways |
+| `set atblanks` | With `softwrap`, break lines at spaces/tabs instead of mid-word |
+| `set autoindent` | New lines start with the previous line's indentation |
+| `set indicator` | Scrollbar on the right showing the viewport's position |
+| `set minibar` | One-line bar at the bottom (name, position, state) instead of the title bar |
+| `set speller "hunspell"` | Spell checker used by `^T` |
 
+## Optional extras
 
-set linenumbers
+| Option | Effect |
+|--------|--------|
+| `set constantshow` | Always show the cursor position on the status bar |
+| `set stateflags` | Show state flags (indent, mark, soft-wrap…) in the top-right corner |
+| `set mouse` | Click to place the cursor, double-click to set the mark (Shift+drag still selects text) |
+| `set backup` | When saving, keep the previous version as `<file>~` |
 
-4. Enable Soft Wrapping
+Two options often suggested elsewhere do not exist in nano 9 and only
+produce startup errors: `set highlight` and `set titlebar`. `set showcursor`
+exists but is not a position display: it shows the cursor in the file browser
+and help viewer for braille users.
 
-For better text navigation, enable soft wrapping:
+## Syntax highlighting
 
+Fedora's `/etc/nanorc` already includes every bundled syntax file. On a
+system where it does not, add this to `~/.nanorc`:
 
-set softwrap
+```
+include "/usr/share/nano/*.nanorc"
+```
 
-5. Cursor Position
+## Key bindings
 
-To show the cursor position at the bottom of the editor, add:
+Bindings take a key, a function and a menu:
 
+```
+bind ^S savefile main
+bind ^Q exit all
+```
 
-set showcursor
-
-6. Enable Backup Files
-
-To create backup files before saving, add:
-
-
-set backup
-
-7. Highlight Search Results
-
-For a better search experience, you can make search results highlighted:
-
-
-set highlight
-
-8. Use Mouse Support
-
-If your terminal supports mouse input, enable it:
-
-
-set mouse
-
-9. Disable the Title Bar
-
-If you prefer a clean look, you can disable the title bar:
-
-
-set titlebar
-
-10. Customize Key Bindings
-
-You can also customize key bindings in ~/.nanorc. For example, to make CTRL + S save and CTRL + Q exit, you can add the following:
-
-
-bind ^S save main
-bind ^Q exit main
-
-Example Configuration
-
-Here's an example of a simple custom ~/.nanorc:
-
-
-set linenumbers
-set softwrap
-set backup
-set highlight
-include /usr/share/nano/*.nanorc
-
-Conclusion
-
-These configurations can improve your productivity and make nano feel more comfortable to use. Experiment with different settings to find what works best for you!
+`^S` already saves in nano 9; rebinding is only needed for other keys.
