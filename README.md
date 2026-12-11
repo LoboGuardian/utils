@@ -51,6 +51,31 @@ cd utils
 
 Review the documentation in the docs directory for detailed usage instructions.
 
+## Updaters
+
+`scripts/updaters/` holds tools that keep software outside the package
+manager current, without root.
+
+| Tool | What it updates |
+|------|-----------------|
+| `appimage-update` | AppImages in `$HOME`, one `.conf` per app in `~/.config/appimage-updater/`. Follows a direct URL or an electron-builder `latest-linux.yml` feed, validates every download (length, ELF and AppImage magic, a real `--appimage-version` run, sha512/sha256), swaps atomically with a `.prev` backup and refuses downgrades. |
+
+Install a tool into your `PATH` and read its options:
+
+```bash
+install -m 755 scripts/updaters/appimage-update ~/.local/bin/appimage-update
+appimage-update --help
+```
+
+A minimal `.conf`, for an app whose releases come with a
+`latest-linux.yml` feed:
+
+```bash
+NAME="Responsively"
+FEED_URL="https://github.com/responsively-org/responsively-app-releases/releases/latest/download/latest-linux.yml"
+DEST="$HOME/.local/bin/ResponsivelyApp.AppImage"
+```
+
 ## License
 [LICENSE](LICENSE)
 
