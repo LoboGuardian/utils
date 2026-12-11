@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# appimage-update — updater for AppImages that dnf does not manage (no root)
+#
+# One .conf per app in ~/.config/appimage-updater/<slug>.conf:
+#   NAME="Responsively"                      # display name
+#   URL="https://…/ResponsivelyApp.AppImage" # direct download (redirects followed)
+#   DEST="$HOME/.local/bin/ResponsivelyApp.AppImage"
+#   DESKTOP_FILE="$HOME/.local/share/applications/responsivelyapp.desktop"  # optional
+#   ICON_DIR="$HOME/.local/share/icons/hicolor"                             # optional
+#   SHA256="…"                               # optional: hand-pinned checksum
+#   MIN_SIZE=1048576                         # optional: minimum expected bytes
+#   ASSET="App-2.0.0.AppImage"               # optional: installed asset, the
+#                                            # downgrade guard's baseline when
+#                                            # DEST carries no version
+#   FEED_URL="https://…/releases/latest/download/latest-linux.yml"
+#                                            # optional: electron-builder feed.
+#                                            # Resolves the versioned asset name
+#                                            # and its sha512; URL is ignored.
+#
+# Usage:
+#   appimage-update                 # update every app
+#   appimage-update <slug> [<slug>] # only those
+#   appimage-update --check         # report only (exit 0 = current, 2 = update)
+#   appimage-update --force         # download even if the validator is unchanged
+#   appimage-update --seed          # record the current state, no download
+#   appimage-update --dry-run       # download and validate, do not install
+#   appimage-update --list          # list the .conf inventory
+#   appimage-update --quiet         # silent when nothing changed (for hooks)
+#
+# Checks before touching anything: length, ELF+AI magic, a real run of
+# --appimage-version, and sha256/sha512 when available. Atomic swap with backup.
+set -uo pipefail
+
+CONF_DIR="${APPIMAGE_UPDATER_CONF:-$HOME/.config/appimage-updater}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/appimage-updater"
+LOCK="${XDG_RUNTIME_DIR:-/tmp}/appimage-update.lock"
+
+CHECK=0; FORCE=0; SEED=0; DRY=0; QUIET=0; LIST=0
+SLUGS=()
+for a in "$@"; do
+  case "$a" in
+    --check) CHECK=1 ;;
+    --force) FORCE=1 ;;
+    --seed)  SEED=1 ;;
+    --dry-run) DRY=1 ;;
+    --quiet) QUIET=1 ;;
+    --list)  LIST=1 ;;
+    -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) echo "Unknown option: $a" >&2; exit 64 ;;
+    *) SLUGS+=("$a") ;;
+  esac
+done
+
+c_ok=$'\e[32m'; c_warn=$'\e[33m'; c_err=$'\e[31m'; c_dim=$'\e[2m'; c_off=$'\e[0m'
+ok()   { (( QUIET )) || printf '%s✓%s %s\n' "$c_ok" "$c_off" "$*"; }
+warn() { printf '%s!%s %s\n' "$c_warn" "$c_off" "$*" >&2; }
+err()  { printf '%s✗%s %s\n' "$c_err" "$c_off" "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+for t in curl sha256sum timeout; do command -v "$t" >/dev/null || die "missing '$t'"; done
+
+[ -d "$CONF_DIR" ] || { (( LIST )) && echo "no configs in $CONF_DIR"; exit 0; }
+mapfile -t CONFS < <(find "$CONF_DIR" -maxdepth 1 -name '*.conf' -printf '%f\n' | sort)
+[ "${#CONFS[@]}" -eq 0 ] && { (( LIST )) && echo "no configs in $CONF_DIR"; exit 0; }
+
+# Every key a .conf may set. They are sourced as globals, so each one must be
+# cleared before the next .conf loads: a key left over from the previous app
+# (FEED_URL above all) would make that app download someone else's binary.
+reset_conf() {
+  NAME=""; URL=""; DEST=""; DESKTOP_FILE=""; ICON_DIR=""; SHA256=""; MIN_SIZE=""
+  FEED_URL=""; ASSET=""; ALLOW_DOWNGRADE=""
+}
+
+# ── --list ──────────────────────────────────────────────────────────────────
+if (( LIST )); then
+  printf '%-16s %-22s %-10s %s\n' "SLUG" "NAME" "UPDATED" "DEST"
+  for c in "${CONFS[@]}"; do
+    slug="${c%.conf}"
+    reset_conf
+    # shellcheck disable=SC1090
+    . "$CONF_DIR/$c"
+    st="$STATE_DIR/$slug.state"
+    if [ -f "$st" ]; then
+      # shellcheck disable=SC1090
+      ( set +u; . "$st"; printf '%-16s %-22s %-10s %s\n' "$slug" "${NAME:0:21}" "${UPDATED:-?}" "${DEST/#$HOME/\~}" )
+    else
+      printf '%-16s %-22s %-10s %s\n' "$slug" "${NAME:0:21}" "no state" "${DEST/#$HOME/\~}"
+    fi
+  done
+  exit 0
+fi
+
+# ── lock (keeps a hook run and a manual run from colliding) ─────────────────
+exec 9>"$LOCK" || die "cannot open $LOCK"
+flock -w 60 9 || die "another appimage-update instance is running"
+
+mkdir -p "$STATE_DIR"
+N_FAIL=0; N_UPD=0; N_CUR=0; N_AVAIL=0; N_SKIP=0
+
